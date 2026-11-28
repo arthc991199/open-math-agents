@@ -1,0 +1,50 @@
+# Fallback when the VPS cannot compile Lean within its 4.25 GiB limit (MLAB_VERIFY=lint-only).
+# This file is meant for the PUBLIC proofs fork (<login>/open-math-agents), branch mlab-verify, together with
+# config/pins.env (docs/PL/INSTRUKCJA_PO.md §7): the publisher pushes verify/proofs/<id>.lean to a verify/<id> branch
+# made from mlab-verify, and this job compiles it on a GitHub runner (16 GB RAM) with the upstream checker at the
+# audited commit — the same lint.py + check.sh as upstream CI. The private application repository is never used
+# for proofs. Untrusted input: no secrets, read-only token.
+name: verify-proof
+on:
+  push:
+    branches: ["verify/**"]
+    paths: ["verify/proofs/**"]
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+        with: {path: lab}
+      - name: upstream checker at the audited commit, data from main
+        run: |
+          set -euo pipefail
+          . lab/config/pins.env
+          git clone -q --filter=blob:none --no-checkout "https://github.com/$OMA_REPO" oma
+          git -C oma sparse-checkout set --no-cone /tools/ /data/ /reductions/ /statements/
+          git -C oma checkout -q "$OMA_COMMIT"
+          git -C oma checkout -q origin/main -- data reductions statements
+          F="$(cd lab && git ls-files verify/proofs | head -1)"
+          ID="$(basename "$F" .lean)"
+          printf '%s' "$ID" | grep -Eq "^[A-Za-z0-9_.'-]+$"
+          mkdir -p oma/proofs && cp "lab/$F" "oma/proofs/$ID.lean"
+          echo "ID=$ID" >> "$GITHUB_ENV"
+      - name: lint before anything compiles
+        run: cd oma && python3 -I tools/lint.py "proofs/$ID.lean" data/catalog.json
+      - name: Lean toolchain, formal-conjectures, Mathlib cache
+        run: |
+          set -euo pipefail
+          C=$(python3 -I -c 'import json;print(json.load(open("oma/data/catalog.json"))["meta"]["upstreamCommit"])')
+          git init -q fc && git -C fc remote add origin https://github.com/google-deepmind/formal-conjectures
+          git -C fc fetch -q --depth 1 origin "$C" && git -C fc checkout -q FETCH_HEAD
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -o /tmp/elan-init.sh
+          sh /tmp/elan-init.sh -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.elan/bin:$PATH"
+          cd fc && lake exe cache get
+      - name: check (compile + axiom audit)
+        run: |
+          cd oma && OMA_FC="$GITHUB_WORKSPACE/fc" bash tools/check.sh "proofs/$ID.lean" /tmp/verdict.json || true
+          python3 -c "import json;d=json.load(open('/tmp/verdict.json'));print(d['verdict'].upper()+':',d['reason']);print(d.get('log','')[-3000:]);exit(0 if d['verdict']=='accepted' else 1)"
